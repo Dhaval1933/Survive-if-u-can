@@ -1,0 +1,415 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>Magic Survival (Vanilla JS)</title>
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<style>
+  html, body { margin:0; height:100%; background:#0d0f14; color:#ecf2f8; font-family:system-ui, Arial, sans-serif; }
+  #canvas { display:block; margin:0 auto; background:#0d0f14; border:2px solid #1f2730; max-width:96vw; max-height:88vh; }
+  #hud { position:fixed; top:8px; left:50%; transform:translateX(-50%); display:flex; gap:14px; align-items:center; }
+  .bar { width:260px; height:14px; background:#1b2430; border:1px solid #273343; border-radius:7px; overflow:hidden; }
+  .bar > span { display:block; height:100%; background:#46d38a; }
+  #xp span { background:#57b0ff; }
+  #overlay, #levelup { position:fixed; inset:0; display:none; align-items:center; justify-content:center; background:rgba(0,0,0,.55); }
+  #overlay.show, #levelup.show { display:flex; }
+  .panel { background:#121a22; border:1px solid #2a3a4a; padding:18px 22px; border-radius:10px; max-width:92vw; }
+  .choices { display:grid; grid-template-columns:1fr; gap:10px; margin-top:10px; }
+  .choice { background:#18222c; border:1px solid #2a3a4a; padding:10px; border-radius:8px; cursor:pointer; }
+  .choice:hover { background:#1c2a36; }
+</style>
+</head>
+<body>
+  <div id="hud">
+    <div>HP</div><div class="bar" id="hp"><span style="width:100%"></span></div>
+    <div>XP</div><div class="bar" id="xp"><span style="width:0%"></span></div>
+    <div>Lv <span id="lvl">1</span></div>
+    <div>Time <span id="time">0:00</span></div>
+    <div>Kills <span id="kills">0</span></div>
+  </div>
+  <canvas id="canvas" width="1100" height="680"></canvas>
+
+  <div id="overlay"><div class="panel">
+    <h2>Defeated</h2>
+    <p>Press Enter to restart</p>
+  </div></div>
+
+  <div id="levelup"><div class="panel">
+    <h2>Choose an upgrade</h2>
+    <div class="choices" id="choices"></div>
+    <p>(Press 1/2/3 or click)</p>
+  </div></div>
+
+<script>
+(() => {
+  const cvs = document.getElementById('canvas');
+  const ctx = cvs.getContext('2d');
+  const W = cvs.width, H = cvs.height;
+
+  // HUD elements
+  const hpBar = document.querySelector('#hp span');
+  const xpBar = document.querySelector('#xp span');
+  const lvlEl = document.getElementById('lvl');
+  const timeEl = document.getElementById('time');
+  const killsEl = document.getElementById('kills');
+  const overlay = document.getElementById('overlay');
+  const levelup = document.getElementById('levelup');
+  const choicesEl = document.getElementById('choices');
+
+  // Camera centered on player in infinite field
+  const cam = { x: 0, y: 0 };
+
+  // Player
+  const player = {
+    x: 0, y: 0, r: 14,
+    vx: 0, vy: 0,
+    speed: 240,
+    hp: 100, hpMax: 100,
+    xp: 0, xpNext: 50, level: 1,
+    cooldown: 0, baseCD: 0.8, // seconds between casts
+    projDmg: 16, projSpeed: 520, projPierce: 1, projCount: 1, projRange: 1.0,
+    magnet: 140, // XP pickup radius
+  };
+
+  // State
+  let running = true;
+  let lastTs;
+  let timeAlive = 0;
+  let kills = 0;
+  const keys = new Set();
+
+  addEventListener('keydown', (e) => {
+    if (!running && e.code === 'Enter') reset();
+    if (levelup.classList.contains('show') && (e.code === 'Digit1' || e.code === 'Digit2' || e.code === 'Digit3')) {
+      const i = parseInt(e.code.slice(-1),10) - 1;
+      takeUpgrade(i);
+    }
+    keys.add(e.code);
+  });
+  addEventListener('keyup', (e) => keys.delete(e.code));
+
+  // Entities
+  const enemies = [];
+  const projs = [];
+  const orbs = [];
+
+  // Pools
+  function newEnemy(x, y, hp=24, speed=80) {
+    return { x, y, r: 12, hp, speed, knock: 0, vx: 0, vy: 0 };
+  }
+  function newProj(x, y, dx, dy, speed, dmg, pierce, life) {
+    return { x, y, r: 5, dx, dy, speed, dmg, pierce, life };
+  }
+  function newOrb(x, y, xp) {
+    return { x, y, r: 6, xp };
+  }
+
+  // Utility
+  function randRange(a,b){ return a + Math.random()*(b-a); }
+  function dist2(ax,ay,bx,by){ const dx=ax-bx, dy=ay-by; return dx*dx+dy*dy; }
+  function unit(ax,ay){ const m=Math.hypot(ax,ay)||1; return {x:ax/m,y:ay/m}; }
+  function clamp(v,a,b){ return Math.max(a, Math.min(b,v)); }
+  function nearestEnemy(px,py) {
+    let best=null, bestD=Infinity;
+    for (const e of enemies) {
+      const d = dist2(px,py,e.x,e.y);
+      if (d < bestD) { bestD=d; best=e; }
+    }
+    return best;
+  }
+
+  // Spawning waves around a moving ring/cone
+  let spawnTimer = 0;
+  let spawnAngle = Math.random()*Math.PI*2;
+  function spawnWave(dt) {
+    spawnTimer -= dt;
+    if (spawnTimer > 0) return;
+    // Adjust difficulty over time
+    const t = timeAlive;
+    const rate = Math.max(0.35, 1.2 - t*0.01);
+    spawnTimer = rate;
+
+    // Move spawn cone slowly
+    spawnAngle += randRange(-0.3, 0.3);
+    const R = Math.max(W, H) * 0.7 + 220; // radius outside screen
+    const n = 6 + Math.floor(t/20); // enemies per wave increases over time
+    for (let i=0;i<n;i++) {
+      const a = spawnAngle + randRange(-0.25, 0.25);
+      const x = player.x + Math.cos(a)*R;
+      const y = player.y + Math.sin(a)*R;
+      const hp = 20 + Math.floor(t*0.6) + Math.floor(Math.random()*8);
+      const speed = 70 + Math.min(90, t*0.6) + Math.random()*20;
+      enemies.push(newEnemy(x,y,hp,speed));
+    }
+  }
+
+  // Collision helpers
+  function circleHit(ax,ay,ar,bx,by,br) {
+    const r = ar+br;
+    return dist2(ax,ay,bx,by) <= r*r;
+  }
+
+  // Leveling and upgrades
+  const upgradePool = [
+    { name: 'Damage +20%', apply: () => player.projDmg = Math.round(player.projDmg*1.2) },
+    { name: 'Cooldown -10%', apply: () => player.baseCD = Math.max(0.2, player.baseCD*0.9) },
+    { name: 'Projectiles +1', apply: () => player.projCount++ },
+    { name: 'Projectile Speed +20%', apply: () => player.projSpeed = Math.round(player.projSpeed*1.2) },
+    { name: 'Pierce +1', apply: () => player.projPierce++ },
+    { name: 'Area +15%', apply: () => player.projRange = Math.min(2.0, player.projRange*1.15) },
+    { name: 'Move Speed +10%', apply: () => player.speed = Math.round(player.speed*1.1) },
+    { name: 'Max HP +20', apply: () => { player.hpMax += 20; player.hp += 20; } },
+    { name: 'Magnet +30%', apply: () => player.magnet *= 1.3 },
+  ];
+
+  let offered = [];
+  function rollUpgrades() {
+    const s = new Set();
+    while (s.size < 3) s.add(Math.floor(Math.random()*upgradePool.length));
+    offered = [...s].map(i => ({ idx: i, ...upgradePool[i] }));
+    // Render buttons
+    choicesEl.innerHTML = '';
+    offered.forEach((o, i) => {
+      const div = document.createElement('div');
+      div.className = 'choice';
+      div.textContent = `${i+1}. ${o.name}`;
+      div.onclick = () => takeUpgrade(i);
+      choicesEl.appendChild(div);
+    });
+    levelup.classList.add('show');
+    running = false;
+  }
+
+  function takeUpgrade(choiceIndex) {
+    const pick = offered[choiceIndex];
+    if (!pick) return;
+    pick.apply();
+    levelup.classList.remove('show');
+    running = true;
+    // Slight heal on level
+    player.hp = Math.min(player.hpMax, player.hp + 10);
+  }
+
+  function addXP(amount) {
+    player.xp += amount;
+    while (player.xp >= player.xpNext) {
+      player.xp -= player.xpNext;
+      player.level++;
+      player.xpNext = Math.round(player.xpNext * 1.35);
+      lvlEl.textContent = player.level.toString();
+      rollUpgrades();
+    }
+    xpBar.style.width = (100 * player.xp / player.xpNext) + '%';
+  }
+
+  // Auto-cast magic missile at nearest enemy
+  function cast(dt) {
+    player.cooldown -= dt;
+    if (player.cooldown > 0) return;
+    if (enemies.length === 0) return;
+
+    const target = nearestEnemy(player.x, player.y);
+    if (!target) return;
+
+    player.cooldown = player.baseCD;
+
+    // Fire projectiles in a small spread around the target direction
+    const dir = unit(target.x - player.x, target.y - player.y);
+    const count = player.projCount;
+    const spread = Math.min(0.4, 0.08 * (count-1));
+    for (let i=0;i<count;i++) {
+      const t = count === 1 ? 0 : (i/(count-1) - 0.5);
+      const a = Math.atan2(dir.y, dir.x) + t * spread;
+      const dx = Math.cos(a), dy = Math.sin(a);
+      projs.push(newProj(player.x, player.y, dx, dy, player.projSpeed, player.projDmg, player.projPierce, 1.2 * player.projRange));
+    }
+  }
+
+  // Input and movement
+  function updatePlayer(dt) {
+    let mx=0,my=0;
+    if (keys.has('KeyA') || keys.has('ArrowLeft')) mx -= 1;
+    if (keys.has('KeyD') || keys.has('ArrowRight')) mx += 1;
+    if (keys.has('KeyW') || keys.has('ArrowUp')) my -= 1;
+    if (keys.has('KeyS') || keys.has('ArrowDown')) my += 1;
+    const u = unit(mx,my);
+    player.vx = u.x * player.speed;
+    player.vy = u.y * player.speed;
+    player.x += player.vx * dt;
+    player.y += player.vy * dt;
+  }
+
+  // Enemies AI: seek player
+  function updateEnemies(dt) {
+    for (let i=enemies.length-1;i>=0;i--) {
+      const e = enemies[i];
+      const d = unit(player.x - e.x, player.y - e.y);
+      // Knockback decays
+      const k = e.knock;
+      e.knock = Math.max(0, k - 4*dt);
+      const kx = k * (-d.x), ky = k * (-d.y);
+      e.vx = d.x * e.speed + kx * 220;
+      e.vy = d.y * e.speed + ky * 220;
+      e.x += e.vx * dt; e.y += e.vy * dt;
+
+      // Contact damage
+      if (circleHit(player.x,player.y,player.r, e.x,e.y,e.r)) {
+        player.hp -= 12 * dt;
+        if (player.hp <= 0) {
+          player.hp = 0;
+          running = false;
+          overlay.classList.add('show');
+        }
+      }
+    }
+  }
+
+  // Projectiles
+  function updateProjectiles(dt) {
+    for (let i=projs.length-1;i>=0;i--) {
+      const p = projs[i];
+      p.x += p.dx * p.speed * dt;
+      p.y += p.dy * p.speed * dt;
+      p.life -= dt;
+      // Hit detection
+      for (let j=enemies.length-1;j>=0 && p.pierce>=0;j--) {
+        const e = enemies[j];
+        if (circleHit(p.x,p.y,p.r, e.x,e.y,e.r)) {
+          e.hp -= p.dmg;
+          e.knock = 1.0;
+          p.pierce -= 1;
+          if (e.hp <= 0) {
+            // Drop XP
+            orbs.push(newOrb(e.x, e.y, 10 + Math.floor(Math.random()*8)));
+            enemies.splice(j,1);
+            kills++; killsEl.textContent = kills.toString();
+          }
+        }
+      }
+      if (p.life <= 0 || p.pierce < 0) projs.splice(i,1);
+    }
+  }
+
+  // XP orbs gravitate toward player within magnet radius
+  function updateOrbs(dt) {
+    for (let i=orbs.length-1;i>=0;i--) {
+      const o = orbs[i];
+      const d2 = dist2(o.x,o.y, player.x,player.y);
+      if (d2 < player.magnet*player.magnet) {
+        const d = Math.max(1, Math.hypot(player.x-o.x, player.y-o.y));
+        const ux = (player.x-o.x)/d, uy=(player.y-o.y)/d;
+        const s = 400;
+        o.x += ux * s * dt; o.y += uy * s * dt;
+      }
+      if (circleHit(o.x,o.y,o.r, player.x,player.y,player.r)) {
+        addXP(o.xp);
+        orbs.splice(i,1);
+      }
+    }
+  }
+
+  // Camera follows player
+  function updateCamera() {
+    cam.x = player.x - W/2;
+    cam.y = player.y - H/2;
+  }
+
+  // Draw
+  function drawGrid() {
+    // parallax grid
+    ctx.fillStyle = '#0d0f14';
+    ctx.fillRect(0,0,W,H);
+    ctx.strokeStyle = '#14202b';
+    ctx.lineWidth = 1;
+    const s = 80, ox = -cam.x % s, oy = -cam.y % s;
+    for (let x=ox; x<W; x+=s) { ctx.beginPath(); ctx.moveTo(x,0); ctx.lineTo(x,H); ctx.stroke(); }
+    for (let y=oy; y<H; y+=s) { ctx.beginPath(); ctx.moveTo(0,y); ctx.lineTo(W,y); ctx.stroke(); }
+  }
+  function drawPlayer() {
+    ctx.fillStyle = '#46d38a';
+    ctx.beginPath(); ctx.arc(player.x - cam.x, player.y - cam.y, player.r, 0, Math.PI*2); ctx.fill();
+  }
+  function drawEnemies() {
+    ctx.fillStyle = '#ff6b6b';
+    for (const e of enemies) {
+      ctx.beginPath(); ctx.arc(e.x - cam.x, e.y - cam.y, e.r, 0, Math.PI*2); ctx.fill();
+    }
+  }
+  function drawProjs() {
+    ctx.fillStyle = '#bfe6ff';
+    for (const p of projs) {
+      ctx.beginPath(); ctx.arc(p.x - cam.x, p.y - cam.y, p.r, 0, Math.PI*2); ctx.fill();
+    }
+  }
+  function drawOrbs() {
+    ctx.fillStyle = '#57b0ff';
+    for (const o of orbs) {
+      ctx.beginPath(); ctx.arc(o.x - cam.x, o.y - cam.y, o.r, 0, Math.PI*2); ctx.fill();
+    }
+  }
+
+  // Main loop
+  function loop(ts) {
+    if (lastTs === undefined) lastTs = ts;
+    let dt = (ts - lastTs) / 1000;
+    lastTs = ts;
+    // dt clamp for hitch safety
+    if (dt > 0.05) dt = 0.05;
+
+    if (running && !levelup.classList.contains('show')) {
+      timeAlive += dt;
+      const mm = Math.floor(timeAlive/60), ss = Math.floor(timeAlive%60).toString().padStart(2,'0');
+      timeEl.textContent = `${mm}:${ss}`;
+      hpBar.style.width = (100 * player.hp / player.hpMax) + '%';
+
+      updatePlayer(dt);
+      cast(dt);
+      spawnWave(dt);
+      updateEnemies(dt);
+      updateProjectiles(dt);
+      updateOrbs(dt);
+      updateCamera();
+    }
+
+    // Render
+    ctx.clearRect(0,0,W,H);
+    drawGrid();
+    drawEnemies();
+    drawProjs();
+    drawOrbs();
+    drawPlayer();
+
+    requestAnimationFrame(loop);
+  }
+
+  function reset() {
+    // Center player and reset state
+    player.x = 0; player.y = 0;
+    player.hp = player.hpMax = 100;
+    player.xp = 0; player.xpNext = 50; player.level = 1;
+    player.cooldown = 0; player.baseCD = 0.8;
+    player.projDmg = 16; player.projSpeed = 520; player.projPierce = 1; player.projCount = 1; player.projRange = 1.0;
+    player.magnet = 140; player.speed = 240;
+    enemies.length = 0; projs.length = 0; orbs.length = 0;
+    timeAlive = 0; kills = 0; killsEl.textContent = '0';
+    xpBar.style.width = '0%'; lvlEl.textContent = '1';
+    overlay.classList.remove('show'); levelup.classList.remove('show');
+    running = true;
+    lastTs = undefined;
+  }
+
+  // Damage on death and restart
+  addEventListener('keydown', (e) => {
+    if (e.code === 'Enter' && overlay.classList.contains('show')) {
+      overlay.classList.remove('show');
+      reset();
+    }
+  });
+
+  // Start game
+  reset();
+  requestAnimationFrame(loop);
+})();
+</script>
+</body>
+</html>
